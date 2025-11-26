@@ -1,0 +1,451 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8"/>
+<title>Traffic Dashboard — Donut + Scatter + Multi-level Stacked Area</title>
+<script src="https://d3js.org/d3.v7.min.js"></script>
+<style>
+  body { font-family: "Segoe UI", Roboto, Arial, sans-serif; background:#f5f7fb; margin:18px; color:#222; }
+  h1 { text-align:center; margin-bottom:6px; }
+  #controls { display:flex; gap:12px; justify-content:center; align-items:center; margin-bottom:14px; }
+  select, button, label { font-size:14px; }
+  
+  /* --- MODIFIED LAYOUT: Single column grid (or flex) to stack rows --- */
+  #container { 
+    display: flex; 
+    flex-direction: column; /* Stack the main rows: (Donut + Area) then (Scatter) */
+    gap: 16px; 
+    align-items: center; 
+  }
+  .top-row {
+    display: flex;
+    flex-wrap: wrap; /* Allows Donut and Area to wrap if window is small */
+    gap: 16px;
+    width: 100%;
+    max-width: 1200px; /* Max width for the whole dashboard */
+    justify-content: center;
+  }
+  .card { background:white; border-radius:10px; padding:12px; box-shadow: 0 6px 18px rgba(0,0,0,0.06); }
+  .chart-title { font-weight:600; text-align:center; margin-bottom:8px; }
+  .legend { display:flex; flex-wrap:wrap; gap:6px; justify-content:center; margin-top:8px; }
+  .legend-item { display:flex; align-items:center; gap:6px; font-size:12px; cursor:pointer; user-select:none; }
+  .legend-swatch { width:14px; height:12px; border-radius:3px; border:1px solid rgba(0,0,0,0.08); }
+  .tooltip { position: absolute; background:white; border:1px solid #777; padding:8px; border-radius:6px; font-size:12px; pointer-events:none; box-shadow:0 6px 18px rgba(0,0,0,0.12); opacity:0; }
+  svg { display:block; }
+  .muted { opacity:0.15; }
+  .control-inline { display:inline-flex; gap:8px; align-items:center; }
+
+  /* Specific width for Donut and Area to be side-by-side */
+  #donutCard { width: 480px; }
+  #areaCard { flex: 1; min-width: 600px; max-width: 760px; }
+  #scatterCard { width: 100%; max-width: 1250px; } /* Scatter to use full width below */
+</style>
+</head>
+<body>
+<h1>Traffic Dashboard — Donut + Scatter + Stacked Area (multi-level)</h1>
+
+<div id="controls">
+  <div class="control-inline">
+    <label for="typeSelect">Select Accident Type:</label>
+    <select id="typeSelect"></select>
+  </div>
+
+  <div class="control-inline">
+    <label for="severitySelect">Severity Filter:</label>
+    <select id="severitySelect">
+      <option value="All">All</option>
+      <option value="Simple">Simple (بسيط)</option>
+      <option value="Severe">Severe (بليغ)</option>
+    </select>
+  </div>
+
+  <div class="control-inline">
+    <label><input type="checkbox" id="splitSeverity"> Split by Severity (small multiples)</label>
+  </div>
+</div>
+
+<div id="container">
+    <div class="top-row">
+    
+    <div class="card" id="donutCard">
+      <div class="chart-title">Donut — Hour Buckets (00–23)</div>
+      <div id="donutWrap"></div>
+    </div>
+
+    <div class="card" id="areaCard">
+      <div class="chart-title">Stacked Area — Composition by Hour (multi-type)</div>
+      <div id="areaWrap"></div>
+      <div class="legend" id="areaLegend"></div>
+    </div>
+
+  </div>
+  
+    <div class="card" id="scatterCard">
+    <div class="chart-title">Scatter — X vs Y (locations)</div>
+    <div id="scatterWrap"></div>
+    <div class="legend" id="scatterLegend"></div>
+  </div>
+</div>
+
+<div class="tooltip" id="tooltip"></div>
+
+<script>
+/* ---------------------------
+   Configuration & Data URL
+----------------------------*/
+const dataUrl = 'https://raw.githubusercontent.com/sheriefAbdallah/CS318/refs/heads/main/Traffic_Incidents.csv';
+const tooltip = d3.select("#tooltip");
+
+// Attempt parsing formats
+const parseDMYHMS = d3.timeParse("%d/%m/%Y %H:%M:%S");
+const parseISO = d3.timeParse("%Y-%m-%d %H:%M:%S");
+
+// Helpers
+function detectSeverity(name){
+  if(!name) return "Other";
+  const t = name + "";
+  if (t.includes("بسيط")) return "Simple";
+  if (t.includes("بليغ")) return "Severe";
+  return "Other";
+}
+function hourToBucket(h){ return Math.max(0, Math.min(5, Math.floor(h/4))); }
+const bucketLabels = ["00–03","04–07","08–11","12–15","16–19","20–23"];
+
+/* ---------------------------
+   State
+----------------------------*/
+let raw = [];
+let allTypes = [];
+let visibleTypes = new Set();
+
+/* ---------------------------
+   Load CSV & preprocess
+----------------------------*/
+d3.csv(dataUrl).then(rows => {
+  raw = rows.map(r => {
+    // robust attempt to parse date/time
+    let dt = null;
+    if (r.acci_time) {
+      dt = parseDMYHMS(r.acci_time) || parseISO(r.acci_time) || (isNaN(Date.parse(r.acci_time)) ? null : new Date(r.acci_time));
+    }
+    // if aci_time missing, fallback to fields (if dataset uses aci_date + aci_time separately, adjust here)
+    let hour = (dt ? dt.getHours() : (r.acci_time && r.acci_time.includes(":") ? +r.acci_time.split(":")[0] : null));
+    if (hour === null || isNaN(hour)) hour = 0;
+    const name = (r.acci_name || "Unknown").trim();
+    const severity = detectSeverity(name);
+    return {
+      rawRow: r,
+      hour,
+      bucket: hourToBucket(hour),
+      date: dt ? d3.timeFormat("%Y-%m-%d")(dt) : null,
+      x: +r.acci_x || null,
+      y: +r.acci_y || null,
+      name,
+      severity
+    };
+  }).filter(d => d.hour !== null);
+
+  // Collect types and populate dropdown
+  allTypes = Array.from(new Set(raw.map(d => d.name))).sort();
+  allTypes.unshift("All Types");
+  const sel = d3.select("#typeSelect");
+  sel.selectAll("option").data(allTypes).enter().append("option").attr("value",d=>d).text(d=>d);
+  // initialize visible types as all
+  allTypes.slice(1).forEach(t => visibleTypes.add(t));
+
+  // Initialize charts
+  initDonut();
+  initArea(); // Area initialized before Scatter to get its width first
+  initScatter();
+
+  // Wire controls
+  d3.select("#typeSelect").on("change", updateAll);
+  d3.select("#severitySelect").on("change", updateAll);
+  d3.select("#splitSeverity").on("change", updateArea);
+  
+  // Removed: d3.select("#resetLegend").on("click", ...)
+
+  // initial render
+  updateAll();
+}).catch(err=>{
+  console.error("CSV load error:", err);
+  d3.select("body").append("pre").text("Error loading CSV: "+err);
+});
+
+/* ---------------------------
+   Utility: filtered dataset by dropdown + severity
+----------------------------*/
+function getFilteredRows(){
+  const selType = d3.select("#typeSelect").node().value;
+  const selSeverity = d3.select("#severitySelect").node().value;
+  return raw.filter(d => (selType === "All Types" ? true : d.name === selType) && (selSeverity === "All" ? true : d.severity === selSeverity));
+}
+
+/* =========================
+   DONUT (Hour Buckets)
+   ========================= */
+let donutSvg;
+function initDonut(){
+  const w = 440, h = 360;
+  donutSvg = d3.select("#donutWrap").append("svg").attr("width", w).attr("height", h).append("g")
+    .attr("transform", `translate(${w/2},${h/2})`);
+}
+
+function updateDonut(){
+  const data = getFilteredRows();
+  const counts = d3.rollups(data, v => v.length, d => d.bucket).map(([b,c])=>({bucket:+b, count:c}));
+  // ensure all buckets present
+  for(let i=0;i<6;i++) if (!counts.find(x=>x.bucket===i)) counts.push({bucket:i,count:0});
+  counts.sort((a,b)=>a.bucket-b.bucket);
+
+  const pie = d3.pie().value(d=>d.count).sort((a,b)=>a.bucket-b.bucket);
+  const arcs = pie(counts);
+  const radius = 140;
+  const arcGen = d3.arc().innerRadius(70).outerRadius(radius).cornerRadius(6);
+
+  const color = d3.scaleOrdinal().domain(d3.range(6)).range(d3.schemeSet2);
+
+  donutSvg.selectAll("*").remove();
+
+  donutSvg.selectAll("path")
+    .data(arcs)
+    .enter().append("path")
+    .attr("d", arcGen)
+    .attr("fill", d=>color(d.data.bucket))
+    .attr("stroke","#fff")
+    .attr("stroke-width",1)
+    .on("mousemove",(event,d)=>{
+      tooltip.style("opacity",1).html(`<strong>${bucketLabels[d.data.bucket]}</strong><br/>Count: ${d.data.count}`)
+        .style("left",(event.pageX+12)+"px").style("top",(event.pageY-12)+"px");
+    })
+    .on("mouseout",()=>tooltip.style("opacity",0));
+
+  // center label
+  const total = d3.sum(counts, d=>d.count);
+  donutSvg.append("text").attr("text-anchor","middle").style("font-size","14px").style("font-weight",600).text(total);
+  donutSvg.append("text").attr("text-anchor","middle").attr("dy","18px").style("font-size","12px").text("Total incidents");
+}
+
+/* =========================
+   SCATTER (X vs Y)
+   ========================= */
+let scatterSvg;
+function initScatter(){
+  // Use dynamic width based on the scatterWrap's parent card's width
+  const w = d3.select("#scatterWrap").node().getBoundingClientRect().width; 
+  const h = 360;
+  scatterSvg = d3.select("#scatterWrap").append("svg").attr("width", w).attr("height", h);
+}
+
+function updateScatter(){
+  const data = getFilteredRows().filter(d=>d.x !== null && d.y !== null);
+  // Recalculate width for responsive update
+  const w = d3.select("#scatterWrap").node().getBoundingClientRect().width;
+  const h = +scatterSvg.attr("height");
+  scatterSvg.attr("width", w);
+
+  const margin = {top:20,right:20,bottom:40,left:60};
+  const innerW = w - margin.left - margin.right, innerH = h - margin.top - margin.bottom;
+
+  scatterSvg.selectAll("*").remove();
+  const g = scatterSvg.append("g").attr("transform", `translate(${margin.left},${margin.top})`);
+
+  if (data.length === 0) {
+    g.append("text").attr("x", innerW/2).attr("y", innerH/2).attr("text-anchor","middle").text("No points for this filter");
+    return;
+  }
+
+  const xScale = d3.scaleLinear().domain(d3.extent(data,d=>d.x)).nice().range([0,innerW]);
+  const yScale = d3.scaleLinear().domain(d3.extent(data,d=>d.y)).nice().range([innerH,0]);
+
+  const color = d3.scaleOrdinal().domain(d3.range(6)).range(d3.schemeTableau10);
+
+  // axes
+  g.append("g").attr("transform",`translate(0,${innerH})`).call(d3.axisBottom(xScale).ticks(6));
+  g.append("g").call(d3.axisLeft(yScale).ticks(6));
+
+  // points
+  g.selectAll("circle").data(data).enter().append("circle")
+    .attr("cx", d=>xScale(d.x))
+    .attr("cy", d=>yScale(d.y))
+    .attr("r", 4)
+    .attr("fill", d=>color(d.bucket))
+    .attr("opacity", 0.85)
+    .on("mousemove",(event,d)=>{
+      tooltip.style("opacity",1).html(`<strong>${d.name}</strong><br/>Hour: ${d.hour}:00<br/>Severity: ${d.severity}`)
+        .style("left",(event.pageX+12)+"px").style("top",(event.pageY-12)+"px");
+    })
+    .on("mouseout",()=>tooltip.style("opacity",0));
+}
+
+/* =========================
+   STACKED AREA (multi-level)
+   ========================= */
+let areaSvg;
+// Use dynamic width for Area as well
+function initArea(){
+  const areaW = d3.select("#areaCard").node().getBoundingClientRect().width - 24; // Card width - padding
+  const areaH = 320;
+  areaSvg = d3.select("#areaWrap").append("svg").attr("width", areaW).attr("height", areaH);
+  renderLegend();
+}
+
+function renderLegend(){
+  // types present in full raw dataset
+  const types = Array.from(new Set(raw.map(d=>d.name))).sort();
+  const legend = d3.select("#areaLegend");
+  legend.selectAll("*").remove();
+
+  const color = d3.scaleOrdinal().domain(types).range(d3.schemeCategory10.concat(d3.schemeSet3));
+
+  types.forEach(t => {
+    const item = legend.append("div").attr("class","legend-item").on("click", ()=>{
+      // toggle visibility
+      if (visibleTypes.has(t)) visibleTypes.delete(t); else visibleTypes.add(t);
+      renderLegend();
+      updateArea();
+    });
+    item.append("div").attr("class","legend-swatch").style("background", visibleTypes.has(t) ? color(t) : "#eee").style("border", visibleTypes.has(t) ? "1px solid rgba(0,0,0,0.08)" : "1px dashed rgba(0,0,0,0.06)");
+    item.append("div").text(t).style("opacity", visibleTypes.has(t) ? 1 : 0.35);
+  });
+}
+
+function updateArea(){
+  // Recalculate width/height for responsive update
+  const areaW = d3.select("#areaCard").node().getBoundingClientRect().width - 24;
+  const areaH = +areaSvg.attr("height");
+  areaSvg.attr("width", areaW);
+  
+  // clear
+  areaSvg.selectAll("*").remove();
+
+  const split = d3.select("#splitSeverity").node().checked;
+  const selSeverity = d3.select("#severitySelect").node().value;
+  // We'll compute two data arrays if split===true, otherwise one aggregated stack
+
+  // Source rows respect dropdown type selection first
+  const selType = d3.select("#typeSelect").node().value;
+  let base = raw.filter(d => (selType === "All Types" ? true : d.name === selType));
+  if (selSeverity !== "All") base = base.filter(d => d.severity === selSeverity);
+
+  // Determine relevant types (visible types ∩ types present in base)
+  const presentTypes = Array.from(new Set(base.map(d=>d.name))).filter(t => visibleTypes.has(t));
+  if (presentTypes.length === 0) {
+    // If none visible, show message
+    areaSvg.append("text").attr("x", areaW/2).attr("y", areaH/2).attr("text-anchor","middle").text("No types selected or no data");
+    return;
+  }
+
+  const hours = d3.range(24);
+
+  // Helper to build stack input for a given subset of rows
+  function buildHourlyRows(rows){
+    const roll = d3.rollup(rows, v => v.length, d => d.hour, d => d.name);
+    // output array of objects {hour:0, typeA:count, typeB:count, ...}
+    return hours.map(h => {
+      const entry = {hour: h};
+      presentTypes.forEach(t => {
+        const count = (roll.get(h) && roll.get(h).get(t)) ? roll.get(h).get(t) : 0;
+        entry[t] = count;
+      });
+      return entry;
+    });
+  }
+  
+  // Box dimensions use the updated areaW
+  const margin = {top:20,right:20,bottom:40,left:50}; // Adjusted left margin for Y axis
+  const innerW = areaW - margin.left - margin.right;
+  const innerH = areaH - margin.top - margin.bottom;
+
+  if (!split) {
+    // Single stacked area using base rows (respect severity filter)
+    const hourlyRows = buildHourlyRows(base);
+    renderSingleStack(hourlyRows, presentTypes, {x:margin.left,y:margin.top,w:innerW,h:innerH});
+  } else {
+    // Small multiples: two stacked areas — Simple and Severe
+    const simpleRows = base.filter(d=>d.severity === "Simple");
+    const severeRows = base.filter(d=>d.severity === "Severe");
+
+    // Build hour rows for each; ensure same types present in both (use presentTypes)
+    const simpleHourly = buildHourlyRows(simpleRows);
+    const severeHourly = buildHourlyRows(severeRows);
+
+    // layout: top half for Simple, bottom half for Severe
+    const topBox = {x:margin.left,y:margin.top,w:innerW,h:innerH/2 - 12};
+    const botBox = {x:margin.left,y:margin.top + topBox.h + 24, w:innerW, h:topBox.h};
+
+    renderSingleStack(simpleHourly, presentTypes, topBox, "Simple");
+    renderSingleStack(severeHourly, presentTypes, botBox, "Severe");
+  }
+}
+
+/* Single stacked area renderer: takes hourlyRows array, keys = presentTypes, box defines drawing area */
+function renderSingleStack(hourlyRows, keys, box, label){
+  const x = d3.scaleLinear().domain([0,23]).range([box.x, box.x + box.w]);
+  const maxY = d3.max(hourlyRows, d => d3.sum(keys, k => d[k]));
+  const y = d3.scaleLinear().domain([0, Math.max(1, maxY)]).range([box.y + box.h, box.y]);
+
+  const color = d3.scaleOrdinal().domain(keys).range(d3.schemeCategory10.concat(d3.schemeSet3));
+
+  const stack = d3.stack().keys(keys).order(d3.stackOrderNone).offset(d3.stackOffsetNone);
+  const series = stack(hourlyRows);
+
+  const areaGen = d3.area().x(d => x(d.data.hour)).y0(d => y(d[0])).y1(d => y(d[1])).curve(d3.curveMonotoneX);
+
+  // group container
+  const g = areaSvg.append("g");
+
+  // axes (only add x axis at bottom-most area)
+  // y axis left for each small multiple
+  const axisLeft = d3.axisLeft(y).ticks(3).tickFormat(d3.format("~s"));
+  g.append("g").attr("transform", `translate(${box.x},0)`).call(axisLeft);
+
+  // draw areas (bottom to top)
+  const layer = g.selectAll(".layer").data(series).enter().append("path")
+    .attr("class","layer")
+    .attr("d", areaGen)
+    .attr("fill", d => color(d.key))
+    .attr("opacity", 0.9)
+    .on("mousemove", (event,d) => {
+      // find nearest hour from mouse x
+      const mx = d3.pointer(event, areaSvg.node())[0];
+      const hour = Math.round(d3.scaleLinear().domain([box.x, box.x+box.w]).range([0,23]).invert(mx));
+      const dataPoint = d.find(p => p.data.hour === hour);
+      const val = dataPoint ? (dataPoint[1] - dataPoint[0]) : 0;
+      tooltip.style("opacity",1).html(`<strong>${d.key}</strong><br/>Hour: ${hour}:00<br/>Count: ${val}`).style("left",(event.pageX+12)+"px").style("top",(event.pageY-12)+"px");
+    })
+    .on("mouseout", ()=> tooltip.style("opacity",0));
+
+  // axis bottom (only for the bottom-most small multiple; if label provided it's bottom; else single chart show axis)
+  const areaH = +areaSvg.attr("height");
+  const isBottom = (!label || (box.y + box.h + 10) >= (areaH - 40));
+  if (isBottom) {
+    const xAxis = d3.axisBottom(d3.scaleLinear().domain([0,23]).range([box.x, box.x+box.w])).ticks(8).tickFormat(d => d + ":00");
+    areaSvg.append("g").attr("transform", `translate(0,${box.y + box.h + 2})`).call(xAxis);
+  } else {
+    // if single chart or top multiple, still add x ticks lightly (for readability)
+    const xAxisMini = d3.axisBottom(d3.scaleLinear().domain([0,23]).range([box.x, box.x+box.w])).ticks(6).tickFormat(d => d + ":00");
+    areaSvg.append("g").attr("transform", `translate(0,${box.y + box.h + 2})`).call(xAxisMini).selectAll("text").style("font-size","10px");
+  }
+
+  // title of small multiple
+  if (label) {
+    areaSvg.append("text").attr("x", box.x + 6).attr("y", box.y - 6).style("font-size","12px").style("font-weight",600).text(label);
+  }
+}
+
+/* =========================
+   Orchestrator: updateAll
+   =========================*/
+function updateAll(){
+  // keep visibleTypes set consistent with types in dataset (do not auto-reset)
+  renderLegend();
+
+  updateDonut();
+  updateScatter();
+  updateArea();
+}
+
+</script>
+</body>
+</html>
